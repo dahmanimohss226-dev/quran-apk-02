@@ -67,7 +67,12 @@ class _ReadingScreenState extends State<ReadingScreen>
   final ScrollController _scrollController = ScrollController();
   final GlobalKey _scrollViewportKey = GlobalKey();
   late PageController _pageController;
-  late List<_SurahPassage> _passages;
+  // سورة واحدة فقط، مقسمة إلى كتل صغيرة تُبنى عند ظهورها.
+  final Map<int, List<Verse>> _versesBySurah = {};
+  List<_Block> _blocks = const [];
+  int _anchorBlock = 0;
+  Key _centerKey = UniqueKey();
+  final Map<String, double> _pageFontCache = {};
 
   late Surah _currentSurah;
   late int _currentAyah;
@@ -89,10 +94,11 @@ class _ReadingScreenState extends State<ReadingScreen>
     _currentPage = widget.currentPage;
     _currentVerseId = widget.startVerseId;
     _pageController = PageController(initialPage: widget.currentPage - 1);
-    _buildPassages();
+    _indexVerses();
+    _showSurah(_currentSurah.n, _currentAyah);
     _scrollController.addListener(_queuePositionUpdate);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _scrollToVerse(_currentSurah.n, _currentAyah);
+      _alignToVerse(_currentAyah);
     });
   }
 
@@ -101,7 +107,8 @@ class _ReadingScreenState extends State<ReadingScreen>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.riwaya.id != widget.riwaya.id ||
         oldWidget.allVerses.length != widget.allVerses.length) {
-      _buildPassages();
+      _indexVerses();
+      _showSurah(widget.initialSurah.n, widget.startAyah);
     }
     if (oldWidget.currentPage != widget.currentPage) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -120,7 +127,6 @@ class _ReadingScreenState extends State<ReadingScreen>
       final ayah = _currentAyah;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _scrollToVerse(surah, ayah);
-        _preservingPosition = false;
       });
     }
     if (oldWidget.readingMode != widget.readingMode && !_isMushaf) {
@@ -128,9 +134,9 @@ class _ReadingScreenState extends State<ReadingScreen>
         _scrollToVerse(_currentSurah.n, _currentAyah);
       });
     }
-    if (oldWidget.startAyah != widget.startAyah ||
-        oldWidget.startVerseId != widget.startVerseId ||
-        oldWidget.initialSurah.n != widget.initialSurah.n) {
+    // المقارنة بالموضع الحالي لا بالقيمة السابقة، ليعمل «اذهب إلى العلامة» دائماً.
+    if (widget.initialSurah.n != _currentSurah.n ||
+        widget.startAyah != _currentAyah) {
       _currentSurah = widget.initialSurah;
       _currentAyah = widget.startAyah;
       _currentVerseId = widget.startVerseId;
@@ -142,23 +148,40 @@ class _ReadingScreenState extends State<ReadingScreen>
     }
   }
 
-  void _buildPassages() {
-    final surahs = {for (final surah in widget.surahs) surah.n: surah};
-    final versesBySurah = <int, List<Verse>>{};
+  void _indexVerses() {
+    _versesBySurah.clear();
     for (final verse in widget.allVerses) {
-      versesBySurah.putIfAbsent(verse.surah, () => <Verse>[]).add(verse);
+      _versesBySurah.putIfAbsent(verse.surah, () => <Verse>[]).add(verse);
     }
-    _passages = [
-      for (final entry in versesBySurah.entries)
-        if (surahs[entry.key] != null)
-          _SurahPassage(
-            surah: surahs[entry.key]!,
-            passage: assembleContinuousPassage(
-              entry.value,
-              orthographicHafs: widget.riwaya.id == 'hafs',
-            ),
+  }
+
+  /// كتلة لكل صفحة مصحف، أو لكل 8 آيات عند غياب الصفحات.
+  void _showSurah(int number, int ayah) {
+    final verses = _versesBySurah[number] ?? const <Verse>[];
+    final groups = <List<Verse>>[];
+    for (var i = 0; i < verses.length; i++) {
+      final startsNew = i == 0 ||
+          (widget.riwaya.hasPages
+              ? verses[i].page != verses[i - 1].page
+              : i % 8 == 0);
+      if (startsNew) groups.add(<Verse>[]);
+      groups.last.add(verses[i]);
+    }
+    _blocks = [
+      for (final group in groups)
+        _Block(
+          surah: number,
+          passage: assembleContinuousPassage(
+            group,
+            orthographicHafs: widget.riwaya.id == 'hafs',
           ),
+        ),
     ];
+    final index = _blocks.indexWhere(
+      (block) => block.passage.verses.any((item) => item.verse.ayah == ayah),
+    );
+    _anchorBlock = index < 0 ? 0 : index;
+    _centerKey = UniqueKey();
   }
 
   void _queuePositionUpdate() {
@@ -177,15 +200,15 @@ class _ReadingScreenState extends State<ReadingScreen>
     if (viewport is! RenderBox) return;
     final viewportTop = viewport.localToGlobal(Offset.zero).dy + 8;
 
-    _SurahPassage? visiblePassage;
+    _Block? visibleBlock;
     RenderParagraph? paragraph;
     double paragraphY = 0;
-    for (final candidate in _passages) {
+    for (final candidate in _blocks) {
       final object = candidate.paragraphKey.currentContext?.findRenderObject();
-      if (object is! RenderParagraph) continue;
+      if (object is! RenderParagraph || !object.attached) continue;
       final top = object.localToGlobal(Offset.zero).dy;
       if (top + object.size.height >= viewportTop) {
-        visiblePassage = candidate;
+        visibleBlock = candidate;
         paragraph = object;
         paragraphY = (viewportTop - top)
             .clamp(0.0, object.size.height)
@@ -193,24 +216,28 @@ class _ReadingScreenState extends State<ReadingScreen>
         break;
       }
     }
-    final currentPassage = visiblePassage;
-    if (currentPassage == null || paragraph == null) return;
+    final currentBlock = visibleBlock;
+    if (currentBlock == null || paragraph == null) return;
+    final surah = widget.surahs
+        .where((item) => item.n == currentBlock.surah)
+        .firstOrNull;
+    if (surah == null) return;
 
     final textPosition = paragraph.getPositionForOffset(
       Offset(paragraph.size.width - 1, paragraphY),
     );
-    final range = currentPassage.passage.verseAtOffset(textPosition.offset);
+    final range = currentBlock.passage.verseAtOffset(textPosition.offset);
     if (range == null) return;
 
     final page = widget.riwaya.hasPages ? range.verse.page : 1;
-    final changed = _currentSurah.n != currentPassage.surah.n ||
+    final changed = _currentSurah.n != surah.n ||
         _currentAyah != range.verse.ayah ||
         _currentVerseId != range.verse.id ||
         _currentPage != page;
     if (!changed) return;
 
     setState(() {
-      _currentSurah = currentPassage.surah;
+      _currentSurah = surah;
       _currentAyah = range.verse.ayah;
       _currentVerseId = range.verse.id;
       _currentPage = page;
@@ -218,7 +245,7 @@ class _ReadingScreenState extends State<ReadingScreen>
     widget.progressStore.schedule(
       widget.riwaya.id,
       ReadingPosition(
-        surah: currentPassage.surah.n,
+        surah: surah.n,
         ayah: range.verse.ayah,
         page: page,
         verseId: range.verse.id,
@@ -226,7 +253,7 @@ class _ReadingScreenState extends State<ReadingScreen>
     );
     widget.onPositionChanged(
       ReadingPosition(
-        surah: currentPassage.surah.n,
+        surah: surah.n,
         ayah: range.verse.ayah,
         page: page,
         verseId: range.verse.id,
@@ -235,38 +262,47 @@ class _ReadingScreenState extends State<ReadingScreen>
   }
 
   void _scrollToVerse(int surahNumber, int ayah) {
-    if (!mounted || !_scrollController.hasClients || _passages.isEmpty) return;
-    final passageIndex = _passages.indexWhere((item) => item.surah.n == surahNumber);
-    if (passageIndex < 0) return;
-    final passage = _passages[passageIndex];
-    final range = passage.passage.verses.firstWhere(
-      (item) => item.verse.ayah == ayah,
-      orElse: () => passage.passage.verses.first,
-    );
-    final renderObject = passage.paragraphKey.currentContext?.findRenderObject();
-    final viewport = _scrollViewportKey.currentContext?.findRenderObject();
-    if (renderObject is! RenderParagraph || viewport is! RenderBox) return;
+    if (!mounted || _isMushaf) return;
+    _preservingPosition = true;
+    setState(() => _showSurah(surahNumber, ayah));
+    if (_scrollController.hasClients) _scrollController.jumpTo(0);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _alignToVerse(ayah));
+  }
 
-    final scaler = OriginalTextScalerScope.maybeOf(context) ??
-        MediaQuery.textScalerOf(context);
-    final painter = TextPainter(
-      text: TextSpan(
-        text: passage.passage.text,
-        style: _quranStyle(),
-      ),
-      textDirection: TextDirection.rtl,
-      textScaler: scaler,
-    )..layout(maxWidth: renderObject.size.width);
-    final caret = painter.getOffsetForCaret(
-      TextPosition(offset: range.textStart),
-      Rect.zero,
-    );
-    final paragraphTop = renderObject.localToGlobal(Offset.zero).dy;
-    final viewportTop = viewport.localToGlobal(Offset.zero).dy;
-    final target = _scrollController.offset + paragraphTop - viewportTop + caret.dy - 8;
-    _scrollController.jumpTo(
-      target.clamp(0.0, _scrollController.position.maxScrollExtent).toDouble(),
-    );
+  /// الكتلة المطلوبة أعلى الشاشة؛ ننزل داخلها إلى بداية الآية.
+  void _alignToVerse(int ayah) {
+    if (!mounted) return;
+    if (_scrollController.hasClients && _anchorBlock < _blocks.length) {
+      final block = _blocks[_anchorBlock];
+      final paragraph = block.paragraphKey.currentContext?.findRenderObject();
+      final viewport = _scrollViewportKey.currentContext?.findRenderObject();
+      final range = block.passage.verses
+          .where((item) => item.verse.ayah == ayah)
+          .firstOrNull;
+      final first = block.passage.verses.first;
+      final isSurahStart = _anchorBlock == 0 && identical(range, first);
+      if (paragraph is RenderParagraph &&
+          viewport is RenderBox &&
+          range != null &&
+          !isSurahStart) {
+        final caret = paragraph.getOffsetForCaret(
+          TextPosition(offset: range.textStart),
+          Rect.zero,
+        );
+        final target = _scrollController.offset +
+            paragraph.localToGlobal(Offset.zero).dy -
+            viewport.localToGlobal(Offset.zero).dy +
+            caret.dy -
+            8;
+        final position = _scrollController.position;
+        _scrollController.jumpTo(
+          target
+              .clamp(position.minScrollExtent, position.maxScrollExtent)
+              .toDouble(),
+        );
+      }
+    }
+    _preservingPosition = false;
   }
 
   TextStyle _quranStyle() => TextStyle(
@@ -298,13 +334,13 @@ class _ReadingScreenState extends State<ReadingScreen>
   }
 
   void _jumpToSurah(int number) {
-    final target = _passages.where((item) => item.surah.n == number).firstOrNull;
-    if (target == null) return;
+    final surah = widget.surahs.where((item) => item.n == number).firstOrNull;
+    if (surah == null) return;
     setState(() {
-      _currentSurah = target.surah;
+      _currentSurah = surah;
       _currentAyah = 1;
-      _currentPage = widget.riwaya.hasPages ? target.surah.page : 1;
-      _currentVerseId = target.passage.verses.firstOrNull?.verse.id;
+      _currentPage = widget.riwaya.hasPages ? surah.page : 1;
+      _currentVerseId = _versesBySurah[number]?.firstOrNull?.id;
     });
     final position = ReadingPosition(
       surah: number,
@@ -377,7 +413,10 @@ class _ReadingScreenState extends State<ReadingScreen>
 
   double _pageFontSize(List<PageLine> lines, double maxWidth, double maxHeight) {
     if (lines.isEmpty) return 12;
-    final lineHeight = 1.5;
+    const lineHeight = 1.5;
+    final cacheKey = '${lines.first.page}:${maxWidth.round()}x${maxHeight.round()}';
+    final cached = _pageFontCache[cacheKey];
+    if (cached != null) return cached;
     final scaler = OriginalTextScalerScope.maybeOf(context) ??
         MediaQuery.textScalerOf(context);
     var size =
@@ -393,7 +432,9 @@ class _ReadingScreenState extends State<ReadingScreen>
           textScaler: scaler,
           maxLines: 1,
         )..layout(maxWidth: maxWidth);
-        if (painter.didExceedMaxLines || painter.width > maxWidth + 0.5) return false;
+        final overflow = painter.didExceedMaxLines || painter.width > maxWidth + 0.5;
+        painter.dispose();
+        if (overflow) return false;
       }
       return true;
     }
@@ -408,15 +449,15 @@ class _ReadingScreenState extends State<ReadingScreen>
         high = middle;
       }
     }
-    size = low;
-    return size;
+    _pageFontCache[cacheKey] = low;
+    return low;
   }
 
   Widget _buildMushafPage(int page) {
     return FutureBuilder<List<PageLine>>(
       future: _linesForPage(page),
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
+        if (!snapshot.hasData && snapshot.connectionState == ConnectionState.waiting) {
           return const Center(child: CircularProgressIndicator());
         }
         final lines = snapshot.data ?? const <PageLine>[];
@@ -484,53 +525,95 @@ class _ReadingScreenState extends State<ReadingScreen>
 
     return MediaQuery(
       data: media.copyWith(textScaler: originalScaler),
-      child: SingleChildScrollView(
+      child: CustomScrollView(
         key: _scrollViewportKey,
         controller: _scrollController,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (final section in _passages) ...[
-              Padding(
-                padding: const EdgeInsets.only(top: 18, bottom: 8),
-                child: Text(
-                  section.surah.name,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontFamily: quranFont,
-                    fontSize: (widget.fontSize * 0.72).clamp(18.0, 52.0).toDouble(),
-                    height: 1.35,
-                    fontWeight: FontWeight.w700,
-                    color: widget.palette.primary,
-                  ),
-                ),
+        center: _centerKey,
+        slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            sliver: SliverList(
+              delegate: SliverChildBuilderDelegate(
+                (context, index) =>
+                    _buildBlock(_anchorBlock - 1 - index, quranFont),
+                childCount: _anchorBlock,
               ),
-              if (section.surah.hasBasmala)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Text(
-                    section.surah.basmala!,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontFamily: quranFont,
-                      fontSize: (widget.fontSize * 0.86).clamp(20.0, 62.0).toDouble(),
-                      height: 1.55,
-                      color: widget.palette.primary,
-                    ),
-                  ),
-                ),
-              Text.rich(
-                TextSpan(text: section.passage.text, style: _quranStyle()),
-                key: section.paragraphKey,
-                textAlign: TextAlign.justify,
-                textDirection: TextDirection.rtl,
-                softWrap: true,
+            ),
+          ),
+          SliverPadding(
+            key: _centerKey,
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            sliver: SliverList(
+              delegate: SliverChildBuilderDelegate(
+                (context, index) =>
+                    _buildBlock(_anchorBlock + index, quranFont),
+                childCount: _blocks.length - _anchorBlock,
               ),
-            ],
-          ],
-        ),
+            ),
+          ),
+        ],
       ),
+    );
+  }
+
+  Widget _buildBlock(int index, String? quranFont) {
+    final block = _blocks[index];
+    final surah = widget.surahs.where((item) => item.n == block.surah).firstOrNull;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (index == 0 && surah != null) ...[
+          Padding(
+            padding: const EdgeInsets.only(top: 18, bottom: 8),
+            child: Text(
+              surah.name,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontFamily: quranFont,
+                fontSize: (widget.fontSize * 0.72).clamp(18.0, 52.0).toDouble(),
+                height: 1.35,
+                fontWeight: FontWeight.w700,
+                color: widget.palette.primary,
+              ),
+            ),
+          ),
+          if (surah.hasBasmala)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                surah.basmala!,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontFamily: quranFont,
+                  fontSize: (widget.fontSize * 0.86).clamp(20.0, 62.0).toDouble(),
+                  height: 1.55,
+                  color: widget.palette.primary,
+                ),
+              ),
+            ),
+        ],
+        Text.rich(
+          TextSpan(text: block.passage.text, style: _quranStyle()),
+          key: block.paragraphKey,
+          textAlign: TextAlign.justify,
+          textDirection: TextDirection.rtl,
+          softWrap: true,
+        ),
+        if (index == _blocks.length - 1 &&
+            nextSurahNumber(block.surah) != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 24, bottom: 8),
+            child: FilledButton(
+              style: FilledButton.styleFrom(
+                minimumSize: const Size.fromHeight(72),
+                backgroundColor: widget.palette.primary,
+                foregroundColor: widget.palette.onPrimary,
+              ),
+              onPressed: () => _jumpToSurah(block.surah + 1),
+              child: const Text('السورة التالية', style: TextStyle(fontSize: 22)),
+            ),
+          ),
+      ],
     );
   }
 
@@ -696,10 +779,10 @@ class _ReadingScreenState extends State<ReadingScreen>
   }
 }
 
-class _SurahPassage {
-  _SurahPassage({required this.surah, required this.passage});
+class _Block {
+  _Block({required this.surah, required this.passage});
 
-  final Surah surah;
+  final int surah;
   final ContinuousPassage passage;
   final GlobalKey paragraphKey = GlobalKey();
 }
